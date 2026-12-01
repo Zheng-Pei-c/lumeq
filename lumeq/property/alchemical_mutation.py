@@ -84,6 +84,84 @@ def nuclear_charge_hessian(mol, atmlst):
     return out
 
 
+def nuclear_mixed_hessian(mol, atmlst, coord_atmlst):
+    r"""Nuclear repulsion derivative d2E / dZ_A dR_B, in Hartree/Bohr."""
+    charges = mol.atom_charges()
+    coords = mol.atom_coords()
+
+    out = np.zeros((len(atmlst), len(coord_atmlst), 3))
+    for ia0, ia in enumerate(atmlst):
+        rij = coords[ia] - coords
+        distance = np.linalg.norm(rij, axis=1)
+        distance[ia] = np.inf
+        derivative = charges[:, None] * rij / distance[:, None]**3
+        for ib0, ib in enumerate(coord_atmlst):
+            out[ia0, ib0] = (-derivative.sum(axis=0) if ia == ib
+                            else derivative[ib])
+    return out
+
+
+def solve_coordinate_response(mf, atmlst=None, max_cycle=50, tol=None,
+                              level_shift=0.0, verbose=None):
+    r"""Coordinate response using PySCF's Hessian and CPHF/CPKS machinery.
+
+    Returns AO occupied-orbital coefficient derivatives with shape
+    ``(len(atmlst), 3, nao, nocc)`` as a NumPy array.
+    As in solve_mo1, both Fock and moving-basis overlap derivatives enter the
+    CPHF equations.  For PCM/SMD coordinate Fock derivatives are included;
+    density-induced solvent response follows with_solvent.equilibrium_solvation,
+    as in solve_charge_response.  Coordinate perturbations are solved
+    separately to avoid nearly dependent RHS vectors in a block Krylov solve.
+    """
+    from pyscf.hessian.rhf import gen_vind
+
+    _check_supported_reference(mf, mf.mo_coeff, mf.mo_occ)
+    atmlst = _as_atom_list(mf.mol, atmlst)
+    if tol is None:
+        tol = getattr(mf, 'conv_tol_cpscf', 1e-9)
+    if max_cycle < 1 or not np.isfinite(tol) or tol <= 0:
+        raise ValueError('max_cycle and tol must be positive')
+    if verbose is None:
+        verbose = mf.verbose
+
+    mol = mf.mol
+    mo_coeff, mo_occ = mf.mo_coeff, mf.mo_occ
+    orbo = mo_coeff[:, mo_occ > 0]
+    mo1 = np.empty((len(atmlst), 3, mol.nao, orbo.shape[1]))
+
+    if len(atmlst):
+        # Solvent Hessian helpers require absolute atom indices, so build
+        # all Fock derivatives before selecting coordinate perturbations.
+        h1ao = mf.Hessian().make_h1(mo_coeff, mo_occ, verbose=verbose)
+        s1a = -mol.intor('int1e_ipovlp', comp=3)
+        aoslices = mol.aoslice_by_atom()
+        fx = gen_vind(mf, mo_coeff, mo_occ)
+
+        for ib0, ib in enumerate(atmlst):
+            p0, p1 = aoslices[ib, 2:]
+            s1ao = np.zeros_like(s1a)
+            s1ao[:, p0:p1] += s1a[:, p0:p1]
+            s1ao[:, :, p0:p1] += s1a[:, p0:p1].transpose(0, 2, 1)
+            h1mo = np.einsum('pi,xpq,qj->xij', mo_coeff, h1ao[ib], orbo)
+            s1mo = np.einsum('pi,xpq,qj->xij', mo_coeff, s1ao, orbo)
+
+            for xyz in range(3):
+                response, _ = cphf.solve(
+                    fx, mf.mo_energy, mo_occ, h1mo[xyz], s1mo[xyz],
+                    max_cycle=max_cycle, tol=tol, level_shift=level_shift,
+                    verbose=verbose)
+                mo1[ib0, xyz] = np.dot(mo_coeff, response)
+
+    return mo1
+
+
+def _coordinate_response_density(mo1, mo_coeff, mo_occ):
+    r"""AO density derivative from coordinate occupied-orbital response."""
+    orbo = mo_coeff[:, mo_occ > 0]
+    dm1 = 2.0 * np.einsum('Bxpi,qi->Bxpq', mo1, orbo)
+    return dm1 + dm1.transpose(0, 1, 3, 2)
+
+
 def _response_density(theta, mo_coeff, mo_occ, symmetric=True):
     r"""Density response from a given orbital rotation ``theta``."""
     orbo = mo_coeff[:, mo_occ > 0]
@@ -504,6 +582,247 @@ class Alchem(rks.RKS):
         return self.z_hess
 
 
+    def solve_coordinate_response(self, atmlst=None, max_cycle=50, tol=None,
+                                  level_shift=0.0, verbose=None):
+        r"""Return coordinate mo1; retain the density derivative as coordinate_dm1."""
+        self.coordinate_response = solve_coordinate_response(
+            self, atmlst=atmlst, max_cycle=max_cycle, tol=tol,
+            level_shift=level_shift, verbose=verbose)
+        self.coordinate_dm1 = _coordinate_response_density(
+            self.coordinate_response, self.mo_coeff, self.mo_occ)
+        return self.coordinate_response
+
+
+    def electronic_mixed_hessian(self, atmlst=None, coord_atmlst=None,
+                                  dm1=None):
+        r"""Coordinate derivative of the electronic charge gradient.
+
+        Includes density response, moving AO centers, and motion of the
+        nucleus defining the charge-perturbation potential -1/r_A.
+        """
+        if atmlst is None: atmlst = getattr(self, 'alchem_atmlst', None)
+        atmlst = _as_atom_list(self.mol, atmlst)
+        coord_atmlst = _as_atom_list(self.mol, coord_atmlst)
+
+        if dm1 is None:
+            self.solve_coordinate_response(coord_atmlst)
+            dm1 = self.coordinate_dm1
+        dm1 = np.asarray(dm1)
+        if dm1.shape != (len(coord_atmlst), 3, self.mol.nao, self.mol.nao):
+            raise ValueError('dm1 must have shape (ncoord, 3, nao, nao)')
+
+        mol = self.mol
+        if not len(atmlst) or not len(coord_atmlst):
+            return np.zeros((len(atmlst), len(coord_atmlst), 3))
+        dm0 = self.make_rdm1()
+        potential = electronic_potential(mol, atmlst)
+        out = np.einsum('Bxpq,Apq->ABx', dm1, potential).real
+
+        aoslices = mol.aoslice_by_atom()
+        for ia0, ia in enumerate(atmlst):
+            with mol.with_rinv_at_nucleus(int(ia)):
+                iprinv = mol.intor('int1e_iprinv', comp=3)
+            for ib0, ib in enumerate(coord_atmlst):
+                p0, p1 = aoslices[ib, 2:]
+                out[ia0, ib0] += 2.0 * np.einsum(
+                    'xpq,pq->x', iprinv[:, p0:p1], dm0[p0:p1]).real
+                if ia == ib:
+                    out[ia0, ib0] -= 2.0 * np.einsum(
+                        'xpq,pq->x', iprinv, dm0).real
+        return out
+
+
+    def solvent_mixed_hessian(self, atmlst=None, coord_atmlst=None,
+                               dm1=None):
+        r"""Coordinate derivative of q_sym . d(v_nuc)/dZ_A for PCM/SMD.
+
+        Includes cavity/solver and surface-integral motion, plus the
+        reaction-field response to the coordinate density derivative.
+        SMD CDS has no charge derivative at fixed element labels/radii.
+        """
+        if atmlst is None: atmlst = getattr(self, 'alchem_atmlst', None)
+        mol = self.mol
+        atmlst = _as_atom_list(mol, atmlst)
+        coord_atmlst = _as_atom_list(mol, coord_atmlst)
+        pcmobj = getattr(self, 'with_solvent', None)
+        if pcmobj is None or not len(atmlst) or not len(coord_atmlst):
+            return np.zeros((len(atmlst), len(coord_atmlst), 3))
+        if pcmobj.frozen:
+            raise NotImplementedError('mixed derivatives require a relaxed solvent')
+
+        if dm1 is None:
+            self.solve_coordinate_response(coord_atmlst)
+            dm1 = self.coordinate_dm1
+        dm1 = np.asarray(dm1)
+        if dm1.shape != (len(coord_atmlst), 3, mol.nao, mol.nao):
+            raise ValueError('dm1 must have shape (ncoord, 3, nao, nao)')
+
+        from pyscf.solvent.hessian.pcm import get_dqsym_dx
+
+        dm0 = self.make_rdm1()
+        pcmobj._get_vind(dm0)
+        q = pcmobj._intermediates['q_sym']
+        v_nuc = nuclear_potential_on_surface(pcmobj, mol, atmlst)
+
+        # PySCF's get_dqsym_dx uses the opposite sign to a center derivative.
+        # Solve all cavity atoms before selecting/reordering coordinate atoms.
+        dq = -get_dqsym_dx(pcmobj, dm0, list(range(mol.natm)))[coord_atmlst]
+        v_ele = pcmobj._get_v(dm1.reshape(-1, mol.nao, mol.nao))
+        dq -= surface_charges_from_potential(pcmobj, v_ele).reshape(dq.shape)
+        out = np.einsum('Ag,Bxg->ABx', v_nuc, dq).real
+
+        surface = pcmobj.surface
+        fakemol = gto.fakemol_for_charges(
+            surface['grid_coords'], expnt=surface['charge_exp']**2)
+        fakemol_nuc = gto.fakemol_for_charges(mol.atom_coords()[atmlst])
+        intor = mol._add_suffix('int2c2e_ip1')
+        ip_nuc = gto.mole.intor_cross(intor, fakemol_nuc, fakemol)
+        ip_grid = gto.mole.intor_cross(intor, fakemol, fakemol_nuc)
+
+        for ia0, ia in enumerate(atmlst):
+            for ib0, ib in enumerate(coord_atmlst):
+                g0, g1 = surface['gslice_by_atom'][ib]
+                out[ia0, ib0] -= np.einsum(
+                    'xg,g->x', ip_grid[:, g0:g1, ia0], q[g0:g1]).real
+                if ia == ib:
+                    out[ia0, ib0] -= np.einsum(
+                        'xg,g->x', ip_nuc[:, ia0], q).real
+        return out
+
+
+    def nuclear_mixed_hessian(self, atmlst=None, coord_atmlst=None):
+        r"""Nuclear contribution to d2E / dZ_A dR_B."""
+        if atmlst is None: atmlst = getattr(self, 'alchem_atmlst', None)
+        return nuclear_mixed_hessian(
+            self.mol, _as_atom_list(self.mol, atmlst),
+            _as_atom_list(self.mol, coord_atmlst))
+
+
+    def alchemical_mixed_hessian(self, atmlst=None, coord_atmlst=None,
+                                  max_cycle=50, tol=None, level_shift=0.0,
+                                  verbose=None):
+        r"""Mixed charge-coordinate energy derivative, not a force derivative.
+
+        Returns ``d2E / dZ_A dR_Bx`` in Hartree/Bohr with shape
+        ``(len(atmlst), len(coord_atmlst), 3)``.  Atom indices are zero-based;
+        charge atoms default to ``alchem_atmlst`` (or all atoms), coordinate
+        atoms default to all atoms.  The coordinate axis follows the requested
+        order independently of the charge axis.  Components are coordinate
+        derivatives of the corresponding charge-gradient contributions, using
+        the same coordinate response.  Equilibrium solvent response requires
+        with_solvent.equilibrium_solvation=True (set by apply_solvent).
+        No displaced geometries or fractional charges are
+        used.  Electron number, element-specific basis functions and cavity
+        radii remain fixed with respect to the nuclear-charge perturbation.
+        DFT uses the fixed-grid quadrature response in PySCF's coordinate
+        Hessian; moving-grid integration corrections are not included.
+        Coordinate responses are read from scf_mo1 in self.chkfile when all
+        requested atoms are available with the expected AO/occupied dimensions;
+        otherwise they are solved here.  The checkpoint must correspond to
+        the current reference and response settings.
+        """
+        _check_supported_reference(self, self.mo_coeff, self.mo_occ)
+        if atmlst is None: atmlst = getattr(self, 'alchem_atmlst', None)
+        atmlst = _as_atom_list(self.mol, atmlst)
+        coord_atmlst = _as_atom_list(self.mol, coord_atmlst)
+
+        mo1 = None
+        if self.chkfile:
+            try: # try to load coordinate response from checkpoint after hessian
+                checkpoint = lib.chkfile.load(self.chkfile, 'scf_mo1')
+            except OSError:
+                checkpoint = None
+            if isinstance(checkpoint, dict):
+                entries = [checkpoint.get(str(ib)) for ib in coord_atmlst]
+                shape = (3, self.mol.nao, np.count_nonzero(self.mo_occ > 0))
+                if all(entry is not None and np.shape(entry) == shape
+                       for entry in entries):
+                    cached = np.asarray(entries).reshape((len(coord_atmlst),) + shape)
+                    if np.isfinite(cached).all():
+                        mo1 = cached
+
+        if mo1 is None:
+            mo1 = self.solve_coordinate_response(
+                coord_atmlst, max_cycle=max_cycle, tol=tol,
+                level_shift=level_shift, verbose=verbose)
+        else:
+            self.coordinate_response = mo1
+            self.coordinate_dm1 = _coordinate_response_density(
+                mo1, self.mo_coeff, self.mo_occ)
+        dm1 = self.coordinate_dm1
+
+        electronic = self.electronic_mixed_hessian(atmlst, coord_atmlst, dm1)
+        nuclear = self.nuclear_mixed_hessian(atmlst, coord_atmlst)
+        solvent = self.solvent_mixed_hessian(atmlst, coord_atmlst, dm1)
+        total = electronic + nuclear + solvent
+
+        self.z_r_hess = lib.tag_array(
+            total, electronic=electronic, nuclear=nuclear, solvent=solvent,
+            atmlst=atmlst, coord_atmlst=coord_atmlst)
+        return self.z_r_hess
+
+
+    def alchemical_hessian_correction(self, atmlst=None, max_cycle=50, tol=None,
+                                      level_shift=0.0, verbose=None, rcond=1e-8):
+        r"""Geometry-relaxation correction to the nuclear-charge Hessian.
+
+        For a stationary reference, the quadratic geometry terms are
+        dZ.T b q + 1/2 q.T K q.  Stationarity gives q = -K^+ b.T dZ,
+        and the charge-Hessian correction is -b K^+ b.T (no factor 1/2).
+        Here b has charge atoms as rows, as in alchemical_mixed_hessian;
+        K is the full Cartesian energy Hessian from PySCF, including nuclear
+        repulsion, electronic and, when attached, solvent contributions.
+        K is computed first so its checkpointed coordinate response can be
+        reused when constructing the mixed Hessian.
+
+        PySCF harmonic analysis with unit masses removes translations and
+        rotations without mass-weighting the Cartesian coordinates.  The
+        inverse is taken over vibrational modes with absolute curvature above
+        rcond times the largest absolute vibrational curvature.  Negative
+        curvatures are retained; a relaxation minimum requires a stable
+        reference geometry.
+
+        Returns a (ncharge, ncharge) correction in Hartree, tagged with the
+        mixed_hessian, coordinate_hessian, atmlst and displacement.  The latter
+        has shape (ncharge, natm, 3) in Bohr per unit nuclear charge; multiply
+        by the actual charge changes to obtain Cartesian displacements.
+        """
+        from pyscf.hessian import thermo
+
+        if not np.isfinite(rcond) or not 0 <= rcond < 1:
+            raise ValueError('rcond must satisfy 0 <= rcond < 1')
+        if atmlst is None: atmlst = getattr(self, 'alchem_atmlst', None)
+        atmlst = _as_atom_list(self.mol, atmlst)
+        hessobj = self.Hessian()
+        hessobj.max_cycle = max_cycle
+        hessobj.level_shift = level_shift
+        if verbose is not None:
+            hessobj.verbose = verbose
+
+        coordinate_hessian = hessobj.kernel()
+        modes = thermo.harmonic_analysis(
+            self.mol, coordinate_hessian, mass=np.ones(self.mol.natm))
+        curvature = modes['force_const_au']
+        cutoff = rcond * max(np.abs(curvature), default=0.0)
+        keep = np.abs(curvature) > cutoff
+        curvature = curvature[keep]
+        vectors = modes['norm_mode'][keep]
+
+        mixed = self.alchemical_mixed_hessian(
+            atmlst=atmlst, max_cycle=max_cycle, tol=tol,
+            level_shift=level_shift, verbose=verbose)
+
+        coupling = np.einsum('Aix,mix->Am', mixed, vectors)
+        displacement = -np.einsum('Am,mix->Aix', coupling / curvature, vectors)
+        correction = np.einsum('Aix,Bix->AB', mixed, displacement)
+        correction = 0.5 * (correction + correction.T)
+
+        self.z_hess_correction = lib.tag_array(
+            correction, mixed_hessian=mixed, coordinate_hessian=coordinate_hessian,
+            displacement=displacement, atmlst=atmlst)
+        return self.z_hess_correction
+
+
     def alchemical_third_order(self, atmlst=None, max_cycle=50, tol=None,
                                level_shift=0.0, verbose=None):
         r"""Third derivative of total energy with respect to nuclear charges.
@@ -571,8 +890,14 @@ class Alchem(rks.RKS):
 
     def alchemical_derivatives(self, atmlst=None, max_cycle=50, tol=None,
                                level_shift=0.0, verbose=None, third_order=True,
-                               solvent_response=True):
-        r"""Compute first, second, and optionally third derivatives of total energy with respect to nuclear charges."""
+                               solvent_response=True, geom_relax=False):
+        r"""Compute first, second, and optionally third charge derivatives.
+
+        geom_relax adds alchemical_hessian_correction to the second
+        derivative.  Its electronic, nuclear and solvent tags remain the
+        fixed-geometry components; the additional matrix is tagged as
+        geom_relax.  The third derivative remains at fixed geometry.
+        """
         if atmlst is None:
             if not hasattr(self, 'alchem_atmlst'):
                 self.set_alchem_atmlst()
@@ -591,6 +916,16 @@ class Alchem(rks.RKS):
         second = self.alchemical_hessian(atmlst=atmlst, max_cycle=max_cycle,
                                          tol=tol, level_shift=level_shift,
                                          verbose=verbose)
+
+        if geom_relax:
+            correction = self.alchemical_hessian_correction(
+                atmlst=atmlst, max_cycle=max_cycle, tol=tol,
+                level_shift=level_shift, verbose=verbose)
+            second = lib.tag_array(
+                second + correction, electronic=second.electronic,
+                nuclear=second.nuclear, solvent=second.solvent,
+                geom_relax=correction)
+            self.z_hess = second
 
         if not third_order:
             return first, second, None
