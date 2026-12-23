@@ -41,6 +41,8 @@ class PhotonStep():
 
         put_keys_kwargs_to_object(self, key, **kwargs)
 
+        if getattr(self, 'thermostat', None) not in (None, 'none', 'nve', 'null'):
+            raise ValueError("Velocity thermostats require classical photons (quantum2)")
         self.frequency = np.atleast_1d(convert_units(
             np.asarray(self.frequency), self.freq_unit, 'hartree'))
         self.freq_unit = 'hartree'
@@ -205,6 +207,13 @@ class PhotonStep2(harmonic_oscillator):
         key.setdefault('init_method', 'none')
         key.setdefault('update_method', 'velocity_verlet')
         super().__init__(key, **kwargs)
+        if self.update_method == 'recursive':
+            raise ValueError('Recursive propagation requires a force callback unavailable for photons')
+
+    def set_thermostat(self, thermostat=None, **options):
+        super().set_thermostat(thermostat, **options)
+        if getattr(self.thermostat, 'remove_com', False):
+            raise ValueError('Photon velocities have no center of mass to remove')
 
     def convert_parameter_units(self, unit_dict):
         self.n_site = 1 # one scalar oscillator per mode

@@ -3,7 +3,7 @@
 The classes in this module act on nuclear velocities and masses.  They are
 agnostic to how the conservative forces are produced, so the same thermostat
 can be used with Born-Oppenheimer DFT, Ehrenfest/RT-TDDFT, or extended
-Lagrangian DFT force callbacks.  The helper ``thermostatted_velocity_verlet_step``
+Lagrangian DFT force callbacks. The helper ``thermostatted_step``
 expects a force callback that updates the electronic state at the new nuclear
 geometry and returns ``(energy, force)``.
 
@@ -31,7 +31,7 @@ References:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from lumeq import np
@@ -61,7 +61,7 @@ class ThermostatResult:
 
 @dataclass(frozen=True)
 class ThermostattedMDStep:
-    """One velocity-Verlet molecular-dynamics step with optional thermostat.
+    """One molecular-dynamics step with optional thermostat.
 
     Attributes:
         coordinate: Updated nuclear coordinates.
@@ -86,16 +86,33 @@ def _validate_velocity_mass(
 
     velocity = np.asarray(velocity, dtype=float)
     mass = np.asarray(mass, dtype=float)
-    if velocity.ndim < 1:
-        raise ValueError("velocity must have at least one dimension.")
+    if velocity.ndim < 1 or not velocity.size or not np.isfinite(velocity).all():
+        raise ValueError("velocity must be a nonempty finite array.")
     if mass.ndim == 0:
         mass = np.full(velocity.shape[0], float(mass))
     if mass.ndim != 1 or mass.shape[0] != velocity.shape[0]:
         raise ValueError("mass must be scalar or have length velocity.shape[0].")
-    if np.any(mass <= 0.0):
-        raise ValueError("all masses must be positive.")
+    if not np.isfinite(mass).all() or np.any(mass <= 0.0):
+        raise ValueError("all masses must be finite and positive.")
     mass_shape = (mass.size,) + (1,) * (velocity.ndim - 1)
     return velocity, mass.reshape(mass_shape)
+
+
+def _validate_bath(temperature: float, k_b: float) -> None:
+    if not np.isfinite(temperature) or temperature < 0:
+        raise ValueError("temperature must be finite and non-negative.")
+    if not np.isfinite(k_b) or k_b <= 0:
+        raise ValueError("k_b must be finite and positive.")
+
+
+def _bath_dof(velocity, dof, remove_com):
+    """Count one translation per component when the bath removes COM motion."""
+    if remove_com:
+        if velocity.shape[0] < 2:
+            raise ValueError("COM removal needs at least two particles.")
+        if dof is None:
+            dof = velocity.size - velocity[0].size
+    return dof
 
 
 def kinetic_energy(velocity: np.ndarray, mass: np.ndarray) -> float:
@@ -118,6 +135,8 @@ def kinetic_temperature(
     mass: np.ndarray,
     dof: Optional[int] = None,
     k_b: float = BOLTZMANN_HARTREE_PER_KELVIN,
+    *,
+    remove_com: bool = False,
 ) -> float:
     """Return the instantaneous kinetic temperature.
 
@@ -129,15 +148,22 @@ def kinetic_temperature(
             ``3 * natoms - 6`` after removing translation or translation plus
             rotation.
         k_b: Boltzmann constant in energy units per Kelvin.
+        remove_com: Subtract COM velocity and exclude one translation per
+            component. An explicit dof count always takes precedence.
 
     Returns:
         Temperature in Kelvin when ``k_b`` is the default Hartree/Kelvin value.
     """
 
     velocity = np.asarray(velocity, dtype=float)
+    if remove_com:
+        velocity = remove_center_of_mass_velocity(velocity, mass)
+        dof = _bath_dof(velocity, dof, True)
     if dof is None:
         dof = velocity.size
-    if dof <= 0:
+    if not np.isfinite(k_b) or k_b <= 0:
+        raise ValueError("k_b must be finite and positive.")
+    if not np.isfinite(dof) or dof <= 0:
         raise ValueError("dof must be positive.")
     return 2.0 * kinetic_energy(velocity, mass) / (float(dof) * float(k_b))
 
@@ -149,8 +175,7 @@ def target_kinetic_energy(
 ) -> float:
     """Return the canonical target kinetic energy ``0.5 * dof * k_B * T``."""
 
-    if temperature < 0.0:
-        raise ValueError("temperature must be non-negative.")
+    _validate_bath(temperature, k_b)
     if dof <= 0:
         raise ValueError("dof must be positive.")
     return 0.5 * float(dof) * float(k_b) * float(temperature)
@@ -176,6 +201,7 @@ def maxwell_boltzmann_velocities(
         Random velocity array with the requested shape.
     """
 
+    _validate_bath(temperature, k_b)
     dummy_velocity = np.zeros(shape)
     _, mass_col = _validate_velocity_mass(dummy_velocity, mass)
     sigma = np.sqrt(float(k_b) * float(temperature) / mass_col)
@@ -247,6 +273,7 @@ class VelocityRescaleThermostat:
         target_k = target_kinetic_energy(self.temperature, dof, self.k_b)
         if current_k <= 0.0:
             raise ValueError("cannot rescale zero-temperature velocities.")
+
         scale = np.sqrt(target_k / current_k)
         velocity_new = scale * velocity
         return ThermostatResult(
@@ -283,17 +310,22 @@ class BerendsenThermostat:
     ) -> ThermostatResult:
         """Apply one Berendsen weak-coupling velocity update."""
 
-        if self.tau <= 0.0:
+        _validate_bath(self.temperature, self.k_b)
+        if not np.isfinite(self.tau) or self.tau <= 0.0:
             raise ValueError("tau must be positive.")
+        if not np.isfinite(dt) or dt < 0:
+            raise ValueError("dt must be finite and non-negative.")
         velocity = np.asarray(velocity, dtype=float)
         current_t = kinetic_temperature(velocity, mass, dof=dof, k_b=self.k_b)
         if current_t <= 0.0:
             raise ValueError("cannot thermostat zero-temperature velocities.")
+
         factor = 1.0 + float(dt) / float(self.tau) * (
             float(self.temperature) / current_t - 1.0
         )
         if factor < 0.0:
             raise ValueError("Berendsen scale factor is negative; reduce dt/tau.")
+
         scale = np.sqrt(factor)
         velocity_new = scale * velocity
         return ThermostatResult(
@@ -314,6 +346,12 @@ class AndersenThermostat:
     During each step, atoms collide with a heat bath with probability
     ``1 - exp(-collision_frequency * dt)``.  Colliding atoms receive fresh
     Maxwell-Boltzmann velocities at the target temperature.
+
+    With remove_com=True, one collision decision is made for the entire
+    group. Refreshing all velocities together and projecting out translation
+    preserves the constrained Maxwell distribution. Projecting after a
+    partial refresh would cool the relative motion. The default temperature
+    diagnostic excludes the removed translations.
     """
 
     temperature: float
@@ -324,7 +362,8 @@ class AndersenThermostat:
     _rng: np.random.Generator = field(init=False, repr=False)
 
     def __post_init__(self):
-        if self.collision_frequency < 0.0:
+        _validate_bath(self.temperature, self.k_b)
+        if not np.isfinite(self.collision_frequency) or self.collision_frequency < 0.0:
             raise ValueError("collision_frequency must be non-negative.")
         self._rng = np.random.default_rng(self.seed)
 
@@ -337,8 +376,11 @@ class AndersenThermostat:
     ) -> ThermostatResult:
         """Apply one Andersen stochastic-collision update."""
 
-        velocity = np.asarray(velocity, dtype=float)
-        probability = 1.0 - np.exp(-float(self.collision_frequency) * float(dt))
+        if not np.isfinite(dt) or dt < 0:
+            raise ValueError("dt must be finite and non-negative.")
+        velocity, _ = _validate_velocity_mass(velocity, mass)
+        dof = _bath_dof(velocity, dof, self.remove_com)
+        probability = -np.expm1(-float(self.collision_frequency) * float(dt))
         random_velocity = maxwell_boltzmann_velocities(
             mass=mass,
             temperature=self.temperature,
@@ -346,11 +388,19 @@ class AndersenThermostat:
             rng=self._rng,
             k_b=self.k_b,
         )
-        collision_mask = self._rng.random(velocity.shape[0]) < probability
-        velocity_new = np.array(velocity, copy=True)
-        velocity_new[collision_mask] = random_velocity[collision_mask]
+
         if self.remove_com:
-            velocity_new = remove_center_of_mass_velocity(velocity_new, mass)
+            collide = self._rng.random() < probability
+            velocity_new = remove_center_of_mass_velocity(
+                random_velocity if collide else velocity, mass
+            )
+            n_collisions = velocity.shape[0] if collide else 0
+        else:
+            collision_mask = self._rng.random(velocity.shape[0]) < probability
+            velocity_new = velocity.copy()
+            velocity_new[collision_mask] = random_velocity[collision_mask]
+            n_collisions = int(np.count_nonzero(collision_mask))
+
         return ThermostatResult(
             velocity=velocity_new,
             kinetic_energy=kinetic_energy(velocity_new, mass),
@@ -360,7 +410,7 @@ class AndersenThermostat:
             metadata={
                 "dt": float(dt),
                 "collision_probability": float(probability),
-                "n_collisions": int(np.count_nonzero(collision_mask)),
+                "n_collisions": n_collisions,
             },
         )
 
@@ -369,10 +419,9 @@ class AndersenThermostat:
 class LangevinThermostat:
     """Langevin Ornstein-Uhlenbeck velocity thermostat.
 
-    This implements the stochastic velocity update used as the ``O`` step in
-    splitting schemes such as BAOAB.  With a conservative DFT force callback,
-    apply it after a full velocity-Verlet step or use
-    ``thermostatted_velocity_verlet_step`` below.
+    This is the O step in BAOAB. The Verlet helper below places it between
+    two half drifts. With remove_com=True, the default temperature
+    diagnostic excludes the removed translations.
     """
 
     temperature: float
@@ -383,7 +432,8 @@ class LangevinThermostat:
     _rng: np.random.Generator = field(init=False, repr=False)
 
     def __post_init__(self):
-        if self.friction < 0.0:
+        _validate_bath(self.temperature, self.k_b)
+        if not np.isfinite(self.friction) or self.friction < 0.0:
             raise ValueError("friction must be non-negative.")
         self._rng = np.random.default_rng(self.seed)
 
@@ -396,14 +446,19 @@ class LangevinThermostat:
     ) -> ThermostatResult:
         """Apply one Langevin heat-bath velocity update."""
 
+        if not np.isfinite(dt) or dt < 0:
+            raise ValueError("dt must be finite and non-negative.")
         velocity, mass_col = _validate_velocity_mass(velocity, mass)
-        decay = np.exp(-float(self.friction) * float(dt))
+        dof = _bath_dof(velocity, dof, self.remove_com)
+        rate_dt = float(self.friction) * float(dt)
+        decay = np.exp(-rate_dt)
         noise_scale = np.sqrt(
-            (1.0 - decay * decay) * self.k_b * self.temperature / mass_col
+            -np.expm1(-2 * rate_dt) * self.k_b * self.temperature / mass_col
         )
         velocity_new = decay * velocity + noise_scale * self._rng.normal(
             size=velocity.shape
         )
+
         if self.remove_com:
             velocity_new = remove_center_of_mass_velocity(velocity_new, mass)
         return ThermostatResult(
@@ -446,7 +501,7 @@ def make_thermostat(name: Optional[str], **kwargs) -> Any:
     raise ValueError(f"Unknown thermostat: {name}")
 
 
-def thermostatted_velocity_verlet_step(
+def thermostatted_step(
     coordinate: np.ndarray,
     velocity: np.ndarray,
     mass: np.ndarray,
@@ -456,8 +511,18 @@ def thermostatted_velocity_verlet_step(
     thermostat: Optional[Any] = None,
     dof: Optional[int] = None,
     force_kwargs: Optional[Dict[str, Any]] = None,
+    *,
+    update_method: str = "velocity_verlet",
 ) -> ThermostattedMDStep:
     """Advance one DFT-driven molecular-dynamics step.
+
+    With velocity Verlet, Langevin uses BAOAB (half kick, half drift,
+    OU, half drift, half kick).
+    Andersen uses the same ordering with a collision at the midpoint.
+    Both report end-of-step velocities, kinetic energies and temperatures.
+    Their scale and metadata describe the stochastic substep. Other baths
+    retain their full-step velocity rescaling after ordinary Verlet.
+    Symplectic Euler applies the bath after the full kick and drift.
 
     The force callback is called at the new nuclear geometry and should update
     the electronic state consistently with the chosen DFT dynamics method.  A
@@ -472,10 +537,11 @@ def thermostatted_velocity_verlet_step(
         force: Current nuclear force.
         dt: Time step in atomic units.
         force_callback: Callable ``energy, force = f(coordinate, **kwargs)``.
-        thermostat: Optional object with an ``apply`` method.  If omitted,
-            the step is standard NVE velocity Verlet.
+        thermostat: Optional object with an ``apply`` method. If omitted,
+            the step is unthermostatted.
         dof: Active degrees of freedom for thermostat temperature diagnostics.
         force_kwargs: Optional keyword arguments passed to ``force_callback``.
+        update_method: "velocity_verlet" (or "vv") or "euler".
 
     Returns:
         ``ThermostattedMDStep`` containing updated coordinates, velocities,
@@ -488,17 +554,49 @@ def thermostatted_velocity_verlet_step(
     if force.shape != velocity.shape or coordinate.shape != velocity.shape:
         raise ValueError("coordinate, velocity, and force must have the same shape.")
 
-    half_velocity = velocity + 0.5 * float(dt) * force / mass_col
-    coordinate_new = coordinate + float(dt) * half_velocity
+    dt = float(dt)
+    if not np.isfinite(dt) or not np.isfinite(coordinate).all() or not np.isfinite(force).all():
+        raise ValueError("dt, coordinate and force must be finite.")
+    if update_method not in ("velocity_verlet", "vv", "euler"):
+        raise ValueError(f"Unknown callback integrator: {update_method}")
+
+    verlet = update_method != "euler"
+    half_dt = 0.5 * dt
+    drift_velocity = velocity + (half_dt if verlet else dt) * force / mass_col
+    midpoint_bath = verlet and isinstance(thermostat, (LangevinThermostat, AndersenThermostat))
+    thermostat_result = None
+
+    if getattr(thermostat, "remove_com", False):
+        dof = _bath_dof(velocity, dof, True)
+        drift_velocity = remove_center_of_mass_velocity(drift_velocity, mass)
+
+    if midpoint_bath:
+        midpoint = coordinate + half_dt * drift_velocity
+        thermostat_result = thermostat.apply(drift_velocity, mass, dt=dt, dof=dof)
+        drift_velocity = thermostat_result.velocity
+        coordinate_new = midpoint + half_dt * drift_velocity
+    else:
+        coordinate_new = coordinate + dt * drift_velocity
+
     force_kwargs = {} if force_kwargs is None else dict(force_kwargs)
     energy_new, force_new = force_callback(coordinate_new, **force_kwargs)
     force_new = np.asarray(force_new, dtype=float)
     if force_new.shape != velocity.shape:
         raise ValueError("force_callback returned a force with the wrong shape.")
 
-    velocity_new = half_velocity + 0.5 * float(dt) * force_new / mass_col
-    thermostat_result = None
-    if thermostat is not None:
+    if not np.isfinite(force_new).all() or not np.isfinite(energy_new):
+        raise ValueError("force_callback returned nonfinite energy or forces.")
+
+    velocity_new = drift_velocity + half_dt * force_new / mass_col if verlet else drift_velocity
+    if midpoint_bath:
+        if thermostat.remove_com:
+            velocity_new = remove_center_of_mass_velocity(velocity_new, mass)
+        thermostat_result = replace(
+            thermostat_result, velocity=velocity_new,
+            kinetic_energy=kinetic_energy(velocity_new, mass),
+            temperature=kinetic_temperature(velocity_new, mass, dof, thermostat.k_b),
+        )
+    elif thermostat is not None:
         thermostat_result = thermostat.apply(
             velocity_new, mass, dt=float(dt), dof=dof
         )

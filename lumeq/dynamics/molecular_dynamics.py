@@ -10,11 +10,19 @@ from lumeq.dynamics import (
         NuclearStep,
         )
 from lumeq.plot import plt
+from .thermostats import BOLTZMANN_HARTREE_PER_KELVIN
 
-kT_AU_to_Kelvin = 0.25 * 9.1093826e-31 * (1.60217653e-19**2 / 8.854187817e-12 / 6.6260693e-34)**2 / 1.3806505e-23
+kT_AU_to_Kelvin = 1. / BOLTZMANN_HARTREE_PER_KELVIN
 
 
 class MolecularDynamics():
+    """Choose update_method and thermostat independently in key and ph_key.
+
+    For example, set update_method='vv', thermostat='langevin' and
+    thermostat_kwargs=dict(temperature=300., friction=0.00025, seed=3).
+    The default is no bath. Only classical photons accept velocity baths.
+    Use separate seeds for independent bath instances.
+    """
     def __init__(self, key, ed_key={}, ph_key={}, **kwargs):
         self.ed_method  = key.pop('ed_method', 'normal')
         self.ph_method  = key.pop('ph_method', None)

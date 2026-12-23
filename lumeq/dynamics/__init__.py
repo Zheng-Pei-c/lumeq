@@ -24,5 +24,5 @@ from .thermostats import (
     maxwell_boltzmann_velocities,
     remove_center_of_mass_velocity,
     target_kinetic_energy,
-    thermostatted_velocity_verlet_step,
+    thermostatted_step,
 )

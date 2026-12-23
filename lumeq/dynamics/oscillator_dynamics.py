@@ -1,9 +1,13 @@
+from copy import copy
+
 from lumeq import np
 from lumeq.utils import print_matrix, convert_units
 from lumeq.utils import put_keys_kwargs_to_object
 from lumeq.utils.sec_mole import get_molecular_center, get_moment_of_inertia
+from .thermostats import AndersenThermostat, LangevinThermostat, NullThermostat, make_thermostat
 
 ELECTRON_MASS_IN_AMU = 5.4857990945e-04 # from qchem
+INERTIA_TOL = 1e-10
 
 def get_boltzmann_beta(temperature):
     # temperature in Kelvin
@@ -36,9 +40,31 @@ class harmonic_oscillator():
 
         put_keys_kwargs_to_object(self, key, **kwargs)
 
+        if self.update_method == 'vv':
+            self.update_method = 'velocity_verlet'
         self.convert_parameter_units(getattr(self, 'unit_dict', None))
 
         self.init_coordinate_velocity()
+        self.set_thermostat(getattr(self, 'thermostat', None),
+                            **getattr(self, 'thermostat_kwargs', {}))
+
+
+    def set_thermostat(self, thermostat=None, **options):
+        """Select an independent velocity bath by name or instance. None disables it."""
+        if isinstance(thermostat, str):
+            options.setdefault('temperature', self.init_temp)
+            thermostat = make_thermostat(thermostat, **options)
+        elif options:
+            raise ValueError('thermostat_kwargs require a thermostat name')
+        if isinstance(thermostat, NullThermostat):
+            thermostat = None
+        if thermostat is not None and not callable(getattr(thermostat, 'apply', None)):
+            raise TypeError('thermostat must be a name or an object with apply()')
+        self.thermostat = thermostat
+
+
+    def _apply_thermostat(self):
+        self.velocity[:] = self.thermostat.apply(self.velocity, self.mass, self.dt).velocity
 
 
     #get_boltzmann_beta = get_boltzmann_beta
@@ -121,18 +147,26 @@ class harmonic_oscillator():
                 self.leapfrog_step(force, kwargs.pop('initial_step', False))
             elif self.update_method == 'velocity_verlet':
                 self.velocity_verlet_step(force, 1)
-                # we will finish the last falf after electronic step
             elif self.update_method == 'recursive':
                 force_func = kwargs.pop('force_func', None)
+                kwargs.pop('initial_step', None)
                 self.recursive_exploration_step(force, force_func, **kwargs)
+            else:
+                raise ValueError(f'Unknown update_method: {self.update_method}')
 
         elif half == 2:
-            # velocity_verlet is cumbersome: energy is calculated here
             if self.update_method == 'velocity_verlet':
                 self.velocity_verlet_step(force, 2)
-
-            # no need to project at every step
-            #return self.project_force(force)
+            if self.thermostat is not None and not self._midpoint_bath():
+                if self.update_method == 'leapfrog':
+                    # Reconstruct v(t+dt) from the actual new acceleration.
+                    kick = .5 * self.dt * np.einsum('i...,i->i...', force, 1./self.mass)
+                    self.velocity[:] = self._lf_velocity + kick
+                self._apply_thermostat()
+                if self.update_method == 'leapfrog':
+                    # Carry the bath impulse into the next position update.
+                    self._lf_velocity = self.velocity - kick
+                self.get_energy(self.velocity)
             self.force = force # save to class
             return force
 
@@ -158,11 +192,21 @@ class harmonic_oscillator():
         self.get_energy(self.velocity)
 
 
+    def _midpoint_bath(self):
+        return (self.update_method == 'velocity_verlet' and
+                isinstance(self.thermostat, (LangevinThermostat, AndersenThermostat)))
+
+
     def velocity_verlet_step(self, force, half):
         r"""Velocity Verlet integration step."""
         self.velocity += .5 * self.dt * np.einsum('i...,i->i...', force, 1./self.mass)
         if half == 1:
-            self.coordinate += self.dt * self.velocity
+            if self._midpoint_bath():
+                self.coordinate += .5 * self.dt * self.velocity
+                self._apply_thermostat()
+                self.coordinate += .5 * self.dt * self.velocity
+            else:
+                self.coordinate += self.dt * self.velocity
         if half == 2:
             self.get_energy(self.velocity)
 
@@ -232,7 +276,7 @@ def angular_property(mass, coords, props):
 
     # total angular property I^-1 * L
     U, s, Vt = np.linalg.svd(inertia)
-    idx = np.where(s[s>1e-10])[0] # singular values are non-negative
+    idx = np.flatnonzero(s > INERTIA_TOL)
     s, U, Vt = 1./s[idx], U[:,idx], Vt[idx]
     #Iinv = np.einsum('ji,j,kj->ik', Vt, s, U) # be careful to the index
 
@@ -357,15 +401,39 @@ class NuclearStep(harmonic_oscillator):
 
         # assume init_coords in AA and change it to A.U.
         self.coordinate = convert_units(np.reshape(self.coordinate, (-1, 3)), 'angstrom', 'bohr')
-        centered = self.coordinate - get_molecular_center(self.mass, self.coordinate)
-        linear = self.natoms == 2 or np.linalg.matrix_rank(centered) <= 1
-        self.ndof = max(0, 3*self.natoms - (5 if linear else 6))
+
+
+    @property
+    def ndof(self):
+        """Internal velocity dimension, using the same rank as angular_property."""
+        inertia = get_moment_of_inertia(self.mass, self.coordinate)
+        rotations = np.count_nonzero(np.linalg.svd(inertia, compute_uv=False) > INERTIA_TOL)
+        return int(3*self.natoms - 3 - rotations)
+
+
+    def set_thermostat(self, thermostat=None, **options):
+        super().set_thermostat(thermostat, **options)
+        if self.thermostat is not None and self.ndof <= 0:
+            raise ValueError('No internal nuclear degrees of freedom to thermostat')
+        if isinstance(self.thermostat, AndersenThermostat) and not self.thermostat.remove_com:
+            # All nuclei are constrained together. Retain the generator state.
+            self.thermostat = copy(self.thermostat)
+            self.thermostat.remove_com = True
+
+
+    def _apply_thermostat(self):
+        # Project before deterministic scaling and after stochastic kicks.
+        if not isinstance(self.thermostat, (AndersenThermostat, LangevinThermostat)):
+            self.project_velocity(self.velocity)
+        result = self.thermostat.apply(self.velocity, self.mass, self.dt, dof=self.ndof)
+        self.project_velocity(result.velocity)
 
 
     def get_kinetic_energy(self, velocity, mass=None):
         super().get_kinetic_energy(velocity, mass)
         # Global translation and rotation are removed from these trajectories.
-        self.temperature = 2.*self.kinetic / self.ndof if self.ndof else 0.
+        dof = self.ndof
+        self.temperature = 2.*self.kinetic / dof if dof else 0.
 
 
     # nuclear atoms only have kinetic energy
