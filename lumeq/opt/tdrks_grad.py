@@ -13,6 +13,12 @@ from pyscf.grad.tdrks import _contract_xc_kernel
 
 from lumeq.utils import print_matrix
 
+def _get_grid_response(td_grad, mf):
+    grid_response = getattr(td_grad, 'grid_response', None)
+    if grid_response is None:
+        grid_response = getattr(mf, 'grid_response', False)
+    return grid_response
+
 
 #
 # Given Y = 0, TDDFT gradients (XAX+XBY+YBX+YAY)^1 turn to TDA gradients (XAX)^1
@@ -68,16 +74,14 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
 
     # firstly form the rhs of z-vector equation
     has_xc = True if hasattr(mf, 'xc') else False
-    grid_response = getattr(td_grad, 'grid_response', None)
-    if grid_response is None:
-        grid_response = getattr(mf, 'grid_response', False)
+    grid_response = _get_grid_response(td_grad, mf)
     if has_xc:
         ni = mf._numint
         omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, mol.spin)
     else: # hf
         omega, alpha, hyb = 0, 0, 1.0
 
-    if abs(hyb) > 1e-10:
+    if not has_xc or ni.libxc.is_hybrid_xc(mf.xc):
         dm = (Pdiff, Ptrans)
         vj, vk = mf.get_jk(mol, dm, hermi=0)
         vk *= hyb
@@ -159,7 +163,7 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
     hcore_deriv = mf_grad.hcore_generator(mol)
     s1 = mf_grad.get_ovlp(mol)
 
-    if abs(hyb) > 1e-10:
+    if not has_xc or ni.libxc.is_hybrid_xc(mf.xc):
         dm = (dm0, dmz1doo, Ptrans, Ptrans.T)
         vj, vk = td_grad.get_jk(mol, dm)
         vk *= hyb
@@ -233,9 +237,11 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
             e1 += numpy.einsum('xij,ji->x', veff1_xc[3,:,p0:p1], Ptrans[:,p0:p1]) * 4
 
     if has_xc and grid_response:
-        excsum, coord_sum = _contract_xc_kernel_grad(td_grad, mf.xc, Ptrans, dmz1doo/4,
-                                    False, False, True, max_memory)
-        de += excsum
+        excsum, _ = _contract_xc_kernel_grad(
+                td_grad, mf.xc, Ptrans, dmz1doo/4,
+                with_exc=True, with_kxc=True, singlet=singlet,
+                max_memory=max_memory)
+        de += excsum[list(atmlst)]
 
     log.timer('TDDFT nuclear gradients', *time0)
     return de
@@ -243,14 +249,35 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
 
 # dmvo, dmoo in AO-representation
 # Note spin-trace is applied for fxc, kxc
-def _contract_xc_kernel_grad(td_grad, xc_code, dmvo, dmoo, with_vxc=True,
-                        with_kxc=True, singlet=True, max_memory=2000):
+def _contract_xc_kernel_grad(td_grad, xc_code, dmvo, dmoo, *, with_exc=True,
+                             with_kxc=True, singlet=True, max_memory=2000):
+    """Grid response of e_xc + v_xc*rho2 + rho1m*f_xc*rho1n.
+
+    with_exc selects the ground-state energy term. with_kxc selects the
+    entire transition-density bilinear, including its f_xc and k_xc terms.
+    XC derivatives are always evaluated at the physical ground density.
+
+    The density convention is rho2=2*rho(sym(dmoo)). dmvo is either one
+    AO density (the gradient quadratic) or two AO densities (the EE
+    bilinear); each transition density is spin-traced by a factor of two.
+    dmvo may be None when with_kxc=False, and only f_xc is then requested.
+
+    Inputs: gradient (Ptrans, dmz1doo/4, True, True),
+    GE (None, dm_z_ao_sym/4, False, False),
+    EE (Ptrans_pair, diff_den_relaxed/2, False, True).
+    Returns (total_grid_response, coordinate_grid_response), both natm x 3.
+    """
     mol = td_grad.mol
     mf = td_grad.base._scf
     grids = mf.grids
 
     ni = mf._numint
     xctype = ni._xc_type(xc_code)
+
+    if not singlet:
+        raise NotImplementedError(f'{xctype} triplet')
+    if xctype not in ('LDA', 'GGA', 'MGGA'):
+        raise NotImplementedError(f'{xctype}')
 
     mo_coeff = mf.mo_coeff
     mo_occ = mf.mo_occ
@@ -260,18 +287,24 @@ def _contract_xc_kernel_grad(td_grad, xc_code, dmvo, dmoo, with_vxc=True,
     nocc = (mo_occ>0).sum()
     dm0 = reduce(numpy.dot, (mo_coeff[:,:nocc], mo_coeff[:,:nocc].T))
 
-    # dmvo ~ reduce(numpy.dot, (orbv, Xai, orbo.T))
-    dmvo = (dmvo + dmvo.T) * .5 # because K_{ia,jb} == K_{ia,jb}
     dmoo = (dmoo + dmoo.T) * .5
+    if with_kxc:
+        if dmvo is None:
+            raise ValueError('dmvo is required when with_kxc=True')
+        dmvo = numpy.asarray(dmvo)
+        if dmvo.shape == (nao, nao):
+            same_transition = True
+            dm1m = (dmvo + dmvo.T) * .5
+            dm1n = dm1m
+        elif dmvo.shape == (2, nao, nao):
+            same_transition = False
+            dm1m, dm1n = (dmvo + dmvo.transpose(0, 2, 1)) * .5
+        else:
+            raise ValueError('dmvo must have shape (nao,nao) or (2,nao,nao)')
 
-    deriv = 3
+    deriv = 3 if with_kxc else 2
     excsum = numpy.zeros((mol.natm,3))
     coord_sum = numpy.zeros_like(excsum)
-
-    if not singlet:
-        raise NotImplementedError(f'{xctype} triplet')
-    if xctype not in ('LDA', 'GGA', 'MGGA'):
-        raise NotImplementedError(f'{xctype}')
 
     def make_vtmp(ao, wv, weight, mask):
         vtmp = numpy.zeros((3, nao, nao))
@@ -306,32 +339,49 @@ def _contract_xc_kernel_grad(td_grad, xc_code, dmvo, dmoo, with_vxc=True,
         exc, vxc, fxc, kxc = ni.eval_xc_eff(xc_code, rho, deriv,
                                             xctype=xctype)
 
-        rho1 = ni.eval_rho(mol, ao0, dmvo, mask, xctype, hermi=1,
-                           with_lapl=False) * 2
         rho2 = ni.eval_rho(mol, ao0, dmoo, mask, xctype, hermi=1,
                            with_lapl=False) * 2
+        if with_kxc:
+            rho1m = ni.eval_rho(mol, ao0, dm1m, mask, xctype, hermi=1,
+                                with_lapl=False) * 2
+            rho1n = rho1m if same_transition else ni.eval_rho(
+                    mol, ao0, dm1n, mask, xctype, hermi=1,
+                    with_lapl=False) * 2
         if xctype == 'LDA':
             rho0 = rho
-            rho1 = rho1[numpy.newaxis]
             rho2 = rho2[numpy.newaxis]
+            if with_kxc:
+                rho1m = rho1m[numpy.newaxis]
+                rho1n = rho1n[numpy.newaxis]
         else:
             rho0 = rho[0]
 
-        # Weight response of f_xc + v_xc*rho2 + rho1*fxc*rho1.
-        wv = exc * rho0
-        wv += numpy.einsum('xg,xg->g', vxc, rho2)
-        wv += numpy.einsum('xg,yg,xyg->g', rho1, rho1, fxc)
+        # Weight response of the selected XC scalar.
+        wv = numpy.einsum('xg,xg->g', vxc, rho2)
+        if with_exc:
+            wv += exc * rho0
+        if with_kxc:
+            wv += numpy.einsum('xg,yg,xyg->g', rho1m, rho1n, fxc)
         excsum += numpy.einsum('g,nxg->nx', wv, weight1)
 
         # Coordinate response of the same scalar with respect to
         # rho0, rho2, and rho1.
-        wv0 = vxc.copy()
-        wv0 += numpy.einsum('yg,xyg->xg', rho2, fxc)
-        wv0 += numpy.einsum('yg,zg,xyzg->xg', rho1, rho1, kxc)
+        wv0 = numpy.einsum('yg,xyg->xg', rho2, fxc)
+        if with_exc:
+            wv0 += vxc
+        if with_kxc:
+            wv0 += numpy.einsum('yg,zg,xyzg->xg', rho1m, rho1n, kxc)
 
-        wv1 = numpy.einsum('yg,xyg->xg', rho1, fxc) * 2
+        terms = [(wv0, dm0), (vxc, dmoo)]
+        if with_kxc:
+            wv1m = numpy.einsum('yg,xyg->xg', rho1n, fxc)
+            if same_transition:
+                terms.append((wv1m * 2, dm1m))
+            else:
+                wv1n = numpy.einsum('yg,xyg->xg', rho1m, fxc)
+                terms.extend(((wv1m, dm1m), (wv1n, dm1n)))
 
-        for wv_i, dm_i in ((wv0, dm0), (vxc, dmoo), (wv1, dmvo)):
+        for wv_i, dm_i in terms:
             vtmp = make_vtmp(ao, wv_i, weight, mask)
             e1 = numpy.einsum('xij,ji->x', vtmp, dm_i) * 4
             excsum[atm_id] += e1
